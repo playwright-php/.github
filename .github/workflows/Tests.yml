@@ -1,0 +1,86 @@
+name: Tests (PHPUnit)
+
+on:
+  workflow_call:
+    inputs:
+      # JSON list; a new PHP release is added here once for every repository.
+      php-versions:
+        type: string
+        required: false
+        default: '["8.2", "8.3", "8.4", "8.5", "8.6"]'
+      php-extensions:
+        type: string
+        required: false
+        default: ''
+      # highest | lowest | locked
+      dependency-versions:
+        type: string
+        required: false
+        default: 'highest'
+      phpunit-args:
+        type: string
+        required: false
+        default: ''
+      # Collected on the last version of php-versions, saved as the "coverage-tests" artifact.
+      coverage:
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  tests:
+    name: "Tests (PHP ${{ matrix.php-version }})"
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ${{ fromJSON(inputs.php-versions) }}
+
+    steps:
+      - name: "Checkout repository"
+        uses: actions/checkout@v4
+
+      - name: "Coverage: select the PHP version"
+        id: coverage
+        env:
+          COVERAGE: ${{ inputs.coverage }}
+          PHP_VERSION: ${{ matrix.php-version }}
+          PHP_VERSIONS: ${{ inputs.php-versions }}
+        run: |
+          if [ "$COVERAGE" = "true" ] && [ "$PHP_VERSION" = "$(jq -r 'last' <<< "$PHP_VERSIONS")" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: "Setup PHP ${{ matrix.php-version }}"
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          coverage: ${{ steps.coverage.outputs.enabled == 'true' && 'pcov' || 'none' }}
+          extensions: ${{ inputs.php-extensions }}
+          tools: composer
+
+      - name: "Composer install (${{ inputs.dependency-versions }})"
+        uses: ramsey/composer-install@v4
+        with:
+          dependency-versions: ${{ inputs.dependency-versions }}
+          composer-options: --prefer-dist
+
+      - name: "Run PHPUnit"
+        env:
+          PHPUNIT_ARGS: ${{ inputs.phpunit-args }}
+          COVERAGE_ARGS: ${{ steps.coverage.outputs.enabled == 'true' && '--coverage-clover=coverage-tests.xml' || '--no-coverage' }}
+        run: |
+          vendor/bin/phpunit --version
+          # shellcheck disable=SC2086
+          vendor/bin/phpunit $PHPUNIT_ARGS $COVERAGE_ARGS
+
+      - name: "Coverage: save the report"
+        if: steps.coverage.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-tests
+          path: coverage-tests.xml
+          if-no-files-found: error
