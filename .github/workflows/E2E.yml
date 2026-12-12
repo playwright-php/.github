@@ -1,0 +1,147 @@
+name: E2E (PHPUnit with browsers)
+
+on:
+  workflow_call:
+    inputs:
+      # Two runs only: the lowest PHP with the lowest dependencies, the highest PHP with the highest.
+      php-low:
+        type: string
+        required: false
+        default: '8.2'
+      php-high:
+        type: string
+        required: false
+        default: '8.6'
+      php-extensions:
+        type: string
+        required: false
+        default: ''
+      node-version:
+        type: string
+        required: false
+        default: '20'
+      # Browser targets and options of playwright-install, e.g. 'chromium --with-deps'.
+      playwright-install-args:
+        type: string
+        required: false
+        default: '--with-deps --verbose'
+      phpunit-args:
+        type: string
+        required: false
+        default: ''
+      # Collected on the php-high run, saved as the "coverage-e2e" artifact.
+      coverage:
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  e2e:
+    name: "E2E (PHP ${{ matrix.php-version }} ${{ matrix.dependencies }})"
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - php-version: ${{ inputs.php-low }}
+            dependencies: 'lowest'
+          - php-version: ${{ inputs.php-high }}
+            dependencies: 'highest'
+
+    env:
+      COVERAGE: ${{ inputs.coverage && matrix.dependencies == 'highest' }}
+
+    steps:
+      - name: "Checkout repository"
+        uses: actions/checkout@v4
+
+      - name: "Setup PHP ${{ matrix.php-version }}"
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          coverage: ${{ env.COVERAGE == 'true' && 'pcov' || 'none' }}
+          extensions: ${{ inputs.php-extensions }}
+          tools: composer
+
+      - name: "Setup Node ${{ inputs.node-version }}"
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: "Composer install (${{ matrix.dependencies }})"
+        uses: ramsey/composer-install@v4
+        with:
+          dependency-versions: ${{ matrix.dependencies }}
+          composer-options: --prefer-dist
+
+      # The library itself ships bin/playwright-install; a package that requires it gets vendor/bin/playwright-install.
+      - name: "Playwright: locate the installer"
+        id: playwright
+        run: |
+          if [ -f vendor/bin/playwright-install ]; then
+            echo "installer=vendor/bin/playwright-install" >> "$GITHUB_OUTPUT"
+          else
+            echo "installer=bin/playwright-install" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Playwright installs the system libraries of the browsers with apt. Keeping the
+      # downloaded packages spares the Ubuntu mirror, which is sometimes slow enough
+      # to stall the install for more than 5 minutes.
+      - name: "APT: keep downloaded packages"
+        id: apt
+        run: |
+          sudo mkdir -p /var/cache/playwright-apt/partial
+          sudo chown "$USER" /var/cache/playwright-apt
+          sudo chown _apt /var/cache/playwright-apt/partial
+          printf '%s\n' 'Dir::Cache::Archives "/var/cache/playwright-apt/";' 'APT::Keep-Downloaded-Packages "true";' \
+            | sudo tee /etc/apt/apt.conf.d/90-playwright-cache > /dev/null
+          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+
+      - name: "APT: cache packages"
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/playwright-apt/*.deb
+          key: playwright-apt-${{ runner.os }}-${{ steps.apt.outputs.image }}-${{ hashFiles('bin/package.json', 'vendor/playwright-php/playwright/bin/package.json') }}
+          restore-keys: |
+            playwright-apt-${{ runner.os }}-${{ steps.apt.outputs.image }}-
+            playwright-apt-${{ runner.os }}-
+
+      - name: "Playwright: cache browsers"
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ms-playwright-${{ runner.os }}-${{ hashFiles('bin/package.json', 'vendor/playwright-php/playwright/bin/package.json') }}
+          restore-keys: ms-playwright-${{ runner.os }}-
+
+      - name: "Playwright: install browsers"
+        timeout-minutes: 15
+        env:
+          INSTALLER: ${{ steps.playwright.outputs.installer }}
+          INSTALL_ARGS: ${{ inputs.playwright-install-args }}
+        run: |
+          for attempt in 1 2 3; do
+            # shellcheck disable=SC2086
+            if timeout 300 php "$INSTALLER" $INSTALL_ARGS; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed or timed out after 5 minutes, retrying."
+          done
+          exit 1
+
+      - name: "Run PHPUnit"
+        env:
+          PHPUNIT_ARGS: ${{ inputs.phpunit-args }}
+          COVERAGE_ARGS: ${{ env.COVERAGE == 'true' && '--coverage-clover=coverage-e2e.xml' || '--no-coverage' }}
+        run: |
+          vendor/bin/phpunit --version
+          # shellcheck disable=SC2086
+          vendor/bin/phpunit $PHPUNIT_ARGS $COVERAGE_ARGS
+
+      - name: "Coverage: save the report"
+        if: env.COVERAGE == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-e2e
+          path: coverage-e2e.xml
+          if-no-files-found: error
